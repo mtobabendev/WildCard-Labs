@@ -1,0 +1,79 @@
+name: WildCard DEV Universal CI
+
+on:
+  push:
+    branches-ignore:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  universal-ci:
+    name: Universal CI (static integrity, exact SHA)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Check out exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          persist-credentials: false
+
+      - name: Verify checked-out commit
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Verify static integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import unquote, urlsplit
+
+          root = Path.cwd().resolve()
+          index = root / "index.html"
+          if not index.is_file() or not index.stat().st_size:
+              raise SystemExit("Missing or empty index.html")
+          print("PASS: nonempty index.html")
+          config = json.loads((root / "vercel.json").read_text(encoding="utf-8-sig"))
+          print("PASS: valid vercel.json")
+
+          def check_local(reference):
+              path = unquote(urlsplit(reference).path)
+              target = (root / path.lstrip("/")).resolve()
+              if not target.is_relative_to(root) or not target.is_file():
+                  raise SystemExit(f"Missing or invalid local file: {reference}")
+              print(f"PASS: {reference}")
+
+          class References(HTMLParser):
+              count = 0
+
+              def handle_starttag(self, tag, attrs):
+                  for key, value in attrs:
+                      if key not in ("src", "href") or not value:
+                          continue
+                      url = urlsplit(value)
+                      if url.scheme or url.netloc or not url.path:
+                          continue
+                      check_local(value)
+                      self.count += 1
+
+          parser = References()
+          parser.feed(index.read_text(encoding="utf-8-sig"))
+          if parser.count == 0:
+              raise SystemExit("No local HTML references checked")
+          rewrites = config["rewrites"]
+          if not isinstance(rewrites, list) or not rewrites:
+              raise SystemExit("No rewrite destinations checked")
+          for rewrite in rewrites:
+              check_local(rewrite["destination"])
+          print(f"Validated {parser.count} HTML references and {len(rewrites)} rewrite destinations")
+          PY
